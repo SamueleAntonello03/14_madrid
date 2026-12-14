@@ -1,0 +1,229 @@
+---
+title: "14_madrid"
+author: "Samuele Antonello 162640"
+date: "2026-12-14"
+output:
+  prettydoc::html_pretty:
+    theme: architect
+    highlight: github
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.align = "center")
+```
+
+# Madrid train bombing network
+
+Lavoriamo sulla rete delle persone sospettate di aver partecipato agli attentati ai treni di Madrid dell'11 marzo 2004 e dei loro parenti, ricostruita da Jose A. Rodriguez a partire dagli articoli di El Pais ed El Mundo. I nodi sono le persone e gli archi non orientati sono i legami, pesati con la forza della connessione (da 1 a 4).
+
+Carichiamo i pacchetti e i dati:
+```{r}
+library(tidyverse) #manipolazione delle tabelle
+library(igraph) #costruzione e analisi della rete
+library(ggraph) #visualizzazione del grafo
+
+nodes = read.csv("names.csv")
+edges = read.csv("edges.csv")
+
+g = graph_from_data_frame(
+  edges,
+  directed = FALSE,
+  vertices = data.frame(id = seq_len(nrow(nodes)), label = nodes$name)
+)
+V(g)$name = V(g)$label
+
+vcount(g)
+ecount(g)
+components(g)$csize
+V(g)$name[degree(g) == 0]
+```
+
+La rete ha 70 persone e 243 legami. C'è una componente principale di 64 nodi e 6 persone isolate. Per un nodo isolato la similarità non è definita (la riga della matrice di adiacenza è tutta nulla, quindi nel coseno si divide per zero e nella correlazione la deviazione standard è zero), perciò le togliamo dall'analisi:
+
+```{r}
+h = delete_vertices(g, which(degree(g) == 0))
+vcount(h)
+```
+
+# Punto 1: le coppie più simili e più dissimili
+
+Due persone sono simili se condividono molti contatti. Associamo a ogni persona la sua colonna della matrice di adiacenza pesata e calcoliamo la similarità con due misure:
+
+- **coseno**: coseno dell'angolo tra i due vettori, va da 0 (nessun contatto in comune) a 1;
+- **Pearson**: coefficiente di correlazione tra i due vettori, va da -1 a 1. È positivo se i due hanno in comune più contatti di quanti ce ne aspetteremmo per caso e negativo se ne hanno meno.
+
+```{r}
+similarity = function(g, type = "cosine") {
+  A = as_adjacency_matrix(g, attr = "weight", sparse = FALSE)
+  if (type == "cosine") {
+    d = sqrt(colSums(A^2))
+    S = diag(1/d) %*% t(A) %*% A %*% diag(1/d)
+    dimnames(S) = dimnames(A)
+  }
+  if (type == "pearson") {
+    S = cor(A)
+  }
+  return(S)
+}
+
+S_cos = similarity(h, "cosine")
+S_pear = similarity(h, "pearson")
+```
+
+Mettiamo tutte le coppie in una tabella, contando ogni coppia una volta sola, e aggiungiamo il numero di contatti delle due persone:
+
+```{r}
+k = degree(h)
+up = upper.tri(S_pear)
+
+pairs = tibble(
+  i = rownames(S_pear)[row(S_pear)[up]],
+  j = colnames(S_pear)[col(S_pear)[up]],
+  cosine = S_cos[up],
+  pearson = S_pear[up]
+) |>
+  mutate(degree_i = k[i], degree_j = k[j])
+
+nrow(pairs)
+sum(pairs$cosine == 0) #coppie senza alcun contatto in comune
+```
+
+## Coppie più simili
+
+```{r}
+pairs |>
+  arrange(desc(pearson)) |>
+  head(10)
+```
+
+La coppia in assoluto più simile è **Abddenabi Koujma - Anuar Asri Rifaat**, con similarità 1. Hanno però un solo contatto ciascuno, lo stesso, quindi il risultato dice poco. Guardiamo allora solo le persone con almeno 5 contatti:
+
+```{r}
+pairs |>
+  filter(degree_i >= 5, degree_j >= 5) |>
+  arrange(desc(pearson)) |>
+  head(10)
+```
+
+Tra le persone con un numero consistente di contatti la coppia più simile è **Mohamed Atta - Ramzi Binalshibh** (coseno 0.92, Pearson 0.91), entrambi con 10 contatti. Seguono **Vinay Kholy - Suresh Kumar** (0.90) e **Abu Musad Alsakaoui - Shakur** (0.88). Sono persone che frequentano quasi esattamente gli stessi contatti, e quindi hanno un ruolo simile nella rete.
+
+## Coppie più dissimili
+
+Con il coseno non riusciamo a distinguere le coppie più dissimili, perché più della metà delle coppie (1134 su 2016) non ha contatti in comune e vale quindi 0. Usiamo Pearson, che tiene conto anche di quanti contatti in comune ci aspetteremmo per caso:
+
+```{r}
+pairs |>
+  arrange(pearson) |>
+  head(10)
+```
+
+Le coppie più dissimili sono **Mohamed Chaoui - José Emilio Suárez** (-0.28) e **Jamal Zougam - José Emilio Suárez** (-0.27). Chaoui e Zougam hanno moltissimi contatti (27 e 29) e Suárez ne ha 8, eppure non ne condividono nessuno: si muovono quindi in parti diverse della rete.
+
+Infine, per capire quali persone sono in media più simili o più diverse da tutte le altre, calcoliamo la similarità media di ciascuna (escludendo quella con sé stessa):
+
+```{r}
+S_off = S_pear
+diag(S_off) = NA
+mean_sim = sort(rowMeans(S_off, na.rm = TRUE))
+
+head(mean_sim, 5) #i più diversi dagli altri
+tail(mean_sim, 5) #i più simili agli altri
+```
+
+La persona più diversa dalle altre è **José Emilio Suárez**, mentre le più simili alle altre sono persone con molti contatti come **Said Berrak**, **Mohamed Chaoui** e **S B Abdelmajid Fakhet**.
+
+# Punto 2: le cellule terroristiche con il clustering gerarchico
+
+Usiamo la dissimilarità come distanza, $d = 1 - \sigma$, e applichiamo il clustering gerarchico con il metodo *average-linkage*: a ogni passo vengono uniti i due gruppi con la distanza media più piccola.
+
+Proviamo entrambe le misure di similarità. Per scegliere il numero di gruppi il metodo più semplice è cercare un salto nelle altezze del dendrogramma, qui però le altezze crescono in modo graduale e non c'è un salto netto:
+
+```{r}
+cc_cos = hclust(as.dist(1 - S_cos), method = "average")
+cc_pear = hclust(as.dist(1 - S_pear), method = "average")
+
+par(mfrow = c(1, 2))
+plot(cc_cos$height, type = "b", main = "Coseno", ylab = "altezza")
+plot(cc_pear$height, type = "b", main = "Pearson", ylab = "altezza")
+par(mfrow = c(1, 1))
+```
+
+Scegliamo quindi il taglio che rende massima la **modularità**, che misura quanti legami cadono dentro i gruppi rispetto a quelli che ci aspetteremmo per caso:
+
+```{r}
+mod_cut = function(cc, k) modularity(h, cutree(cc, k), weights = E(h)$weight)
+
+cuts = tibble(k = 2:20) |>
+  mutate(
+    coseno = map_dbl(k, \(x) mod_cut(cc_cos, x)),
+    pearson = map_dbl(k, \(x) mod_cut(cc_pear, x))
+  ) |>
+  pivot_longer(-k, names_to = "similarity", values_to = "modularity")
+
+cuts |>
+  group_by(similarity) |>
+  slice_max(modularity, n = 1)
+
+cuts |>
+  ggplot(aes(x = k, y = modularity, colour = similarity)) +
+  geom_line() +
+  geom_point() +
+  labs(x = "Numero di cluster", y = "Modularità", colour = "Similarità")
+```
+
+Con Pearson otteniamo la modularità più alta (0.405) con soli **5 gruppi**, con il coseno invece il massimo è più basso (0.374) e richiede 13 gruppi molto frammentati. Usiamo quindi la dissimilarità di Pearson e tagliamo il dendrogramma in 5 cluster:
+
+```{r, fig.width=12, fig.height=7}
+plot(cc_pear, cex = 0.7, main = "Dendrogramma (dissimilarità di Pearson)",
+     xlab = "", sub = "")
+rect.hclust(cc_pear, k = 5, border = "blue")
+```
+
+```{r}
+cell = cutree(cc_pear, k = 5)
+
+split(names(cell), cell)
+```
+
+## Visualizzazione delle cellule nella rete
+
+Coloriamo ogni nodo in base alla cellula di appartenenza, in grigio le persone isolate. La dimensione dei nodi è proporzionale al numero di contatti e lo spessore degli archi alla forza del legame:
+
+```{r, fig.width=12, fig.height=10}
+V(g)$cell = as.character(cell[V(g)$name])
+V(g)$cell[is.na(V(g)$cell)] = "isolati"
+V(g)$degree = degree(g)
+
+set.seed(123)
+ggraph(g, layout = "fr") +
+  geom_edge_link(aes(edge_width = weight), colour = "grey70", alpha = 0.6) +
+  geom_node_point(aes(colour = cell, size = degree)) +
+  geom_node_text(aes(label = name), size = 3, repel = TRUE, max.overlaps = 20) +
+  scale_edge_width(range = c(0.3, 2), name = "Forza del legame") +
+  scale_colour_manual(
+    values = c("1" = "firebrick", "2" = "steelblue", "3" = "forestgreen",
+               "4" = "darkorange", "5" = "purple", "isolati" = "grey50"),
+    name = "Cellula"
+  ) +
+  scale_size(range = c(2, 9), name = "Contatti") +
+  labs(title = "Le cellule della rete di Madrid") +
+  theme_graph(base_family = "sans")
+```
+
+Per descrivere le cellule guardiamo quante persone contengono e chi ha più contatti in ciascuna:
+
+```{r}
+tibble(name = names(cell), cell = cell, degree = degree(h)[names(cell)]) |>
+  group_by(cell) |>
+  mutate(size = n()) |>
+  slice_max(degree, n = 4, with_ties = FALSE) |>
+  ungroup()
+```
+
+Le cinque cellule che troviamo sono:
+
+- **Cellula 1** (24 persone): è la più grande e contiene i nodi con più contatti della rete, Jamal Zougam (29), Mohamed Chaoui (27), Imad Eddin Barakat (22) e Amer Azizi (18);
+- **Cellula 2** (21 persone): i più connessi sono Said Berrak, Naima Oulad Akcha, Abderrahim Zbakh e Jamal Ahmidan, e vi troviamo diverse persone con lo stesso cognome (Ahmidan e Oulad Akcha);
+- **Cellula 3** (10 persone): comprende Semaan Gaby Eid, José Emilio Suárez, Emilio Llamo e Ivan Granados. Nel grafo è un gruppo periferico, con pochi collegamenti verso il resto della rete, coerente con la forte dissimilarità di Suárez vista nel punto 1;
+- **Cellula 4** (5 persone): un piccolo gruppo con Mamoun Darkazanli, Taysir Alouny e Mohamed Bahaiah;
+- **Cellula 5** (4 persone): Moutaz Almallah, Mohamed Almallah, Said Chedadi e Fouad El Morabit Anghar.
